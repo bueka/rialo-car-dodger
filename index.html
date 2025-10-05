@@ -1,0 +1,454 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no" />
+<title>Car Dodger — Stable Build</title>
+<style>
+  :root{
+    --bg:#0c1016; --lane:#16202e; --road:#0e141d; --txt:#e9f1ff;
+    --accent:#00e0b8; --danger:#ff5c7a; --power:#ffd166;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%;background:radial-gradient(1000px 600px at 50% 40%,#101826,#0b1119);color:var(--txt);font:16px/1.4 system-ui,Segoe UI,Inter,Arial}
+  .wrap{width:min(96vw,420px);margin:16px auto 24px}
+  header{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;gap:10px}
+  h1{margin:0;font-size:18px;letter-spacing:.5px;display:flex;align-items:center;gap:8px;white-space:nowrap}
+  h1 .dot{width:10px;height:10px;border-radius:999px;background:var(--accent)}
+  .hud{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+  .pill{border:1px solid #243045;padding:4px 8px;border-radius:999px;font-size:13px}
+  .pill select{background:#101725;color:var(--txt);border:1px solid #243045;border-radius:8px;padding:3px 8px;margin-left:6px}
+  canvas{width:100%;height:auto;display:block;background:var(--road);border-radius:16px;box-shadow:0 10px 40px rgba(0,0,0,.45),inset 0 0 0 1px rgba(255,255,255,.05)}
+  .hint{margin-top:6px;font-size:13px;opacity:.75}
+  .btns{display:flex;gap:8px;margin-top:10px}
+  .btn{flex:1;background:#131b27;border:1px solid #243045;color:var(--txt);padding:10px 12px;border-radius:12px;cursor:pointer}
+  .btn:active{transform:translateY(1px)}
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1><span class="dot"></span>Car Dodger</h1>
+      <div class="hud">
+        <span class="pill">←/→: Geser</span>
+        <span class="pill">Space: Pause</span>
+        <span class="pill">R: Reset</span>
+        <span class="pill">Level:
+          <select id="diffSel">
+            <option value="easy">Easy (1)</option>
+            <option value="medium" selected>Medium (2)</option>
+            <option value="hard">Hard (3)</option>
+            <option value="insane">Insane (4)</option>
+          </select>
+        </span>
+      </div>
+    </header>
+
+    <canvas id="game" width="420" height="720" aria-label="Car Dodger"></canvas>
+    <div class="hint">Spritesheet: <code>assets/cars.png</code> (kiri→kanan: biru, merah, kuning). Stiker kap opsional: <code>assets/logo.png</code>.</div>
+    <div class="btns">
+      <button class="btn" id="leftBtn">←</button>
+      <button class="btn" id="pauseBtn">Pause</button>
+      <button class="btn" id="rightBtn">→</button>
+    </div>
+  </div>
+
+<script>
+/** ====== CONFIG & ASSETS ====== */
+const cvs = document.getElementById('game');
+const ctx = cvs.getContext('2d');
+const W = cvs.width, H = cvs.height;
+function getCSS(v){ return getComputedStyle(document.documentElement).getPropertyValue(v).trim(); }
+
+const BRAND_TEXT = 'RIALO'; // teks besar di tengah jalan
+const ACCENT = getCSS('--accent');
+
+const LANES = 3;
+const LANE_PAD = 14;
+const PLAYER_W = 58, PLAYER_H = 110;
+const OB_W = 58, OB_H = 110;
+
+const SLOWMO_FACTOR = 0.35;
+
+// Default values, akan ditimpa applyDifficulty()
+let SPEED_BASE = 3.2;
+let SPEED_INC  = 0.0009;
+let SPAWN_BASE = 850;
+let SPAWN_MIN  = 360;
+let POWER_RATE = 0.18;
+
+const DIFFS = {
+  easy:   { SPEED_BASE:2.6, SPEED_INC:0.0006, SPAWN_BASE:1000, SPAWN_MIN:540, POWER_RATE:0.26 },
+  medium: { SPEED_BASE:3.2, SPEED_INC:0.0009, SPAWN_BASE:850,  SPAWN_MIN:360, POWER_RATE:0.18 },
+  hard:   { SPEED_BASE:3.9, SPEED_INC:0.0012, SPAWN_BASE:740,  SPAWN_MIN:300, POWER_RATE:0.12 },
+  insane: { SPEED_BASE:4.8, SPEED_INC:0.0016, SPAWN_BASE:640,  SPAWN_MIN:240, POWER_RATE:0.08 },
+};
+
+const LANE_COLOR = getCSS('--lane');
+const POWER = getCSS('--power');
+
+/* === IMAGES === */
+// PNG 1 baris: [biru, merah, kuning]
+const carsImg = new Image();
+carsImg.src = 'assets/cars.png';
+
+// Stiker di kap mobil (opsional)
+const logoImg = new Image();
+logoImg.src = 'assets/logo.png';
+
+// Mapping frame
+const SPRITE_COLS = 3;
+const FRAMES = {
+  PLAYER_RED: 1,  // merah di tengah
+  ENEMY_BLUE: 0,  // biru di kiri
+  ENEMY_YELLOW: 2 // kuning di kanan
+};
+
+/* === AUDIO (WebAudio, tanpa file) === */
+let audioCtx = null;
+function initAudio(){
+  if (!audioCtx) audioCtx = new (window.AudioContext||window.webkitAudioContext)();
+  else if (audioCtx.state === 'suspended') audioCtx.resume();
+}
+function beep({freq=660, dur=0.08, type='sine', gain=0.06, delay=0}={}){
+  if (!audioCtx) return;
+  const t = audioCtx.currentTime + delay;
+  const o = audioCtx.createOscillator();
+  const g = audioCtx.createGain();
+  o.type = type; o.frequency.setValueAtTime(freq, t);
+  g.gain.setValueAtTime(gain, t);
+  o.connect(g).connect(audioCtx.destination);
+  o.start(t); o.stop(t + dur);
+}
+function sfxPickupSlow(){ beep({freq:900,dur:.06,gain:.06}); beep({freq:1200,dur:.06,gain:.05,delay:.07}); }
+function sfxPickupShield(){ beep({freq:660,dur:.06,gain:.06}); beep({freq:880,dur:.06,gain:.06,delay:.06}); beep({freq:1100,dur:.06,gain:.05,delay:.12}); }
+function sfxShieldBreak(){ beep({freq:260,dur:.08,type:'square',gain:.06}); }
+function sfxGameOver(){ beep({freq:520,dur:.1,gain:.06}); beep({freq:360,dur:.12,gain:.06,delay:.1}); beep({freq:220,dur:.16,gain:.06,delay:.22}); }
+function sfxPause(){ beep({freq:500,dur:.06,gain:.05}); }
+function sfxResume(){ beep({freq:800,dur:.06,gain:.05}); }
+function sfxLevel(){ beep({freq:980,dur:.08,gain:.06}); }
+
+/** Aktifkan audio pada interaksi pertama */
+addEventListener('pointerdown', initAudio, {once:true});
+addEventListener('keydown', initAudio, {once:true});
+
+/** ====== STATE ====== */
+const state = {
+  lanes: LANES, laneW: 0,
+  scroll: 0, speed: SPEED_BASE,
+  elapsed: 0, lastSpawn: 0, spawnInterval: SPAWN_BASE,
+  score: 0, high: parseInt(localStorage.getItem('carDodgerHigh')||'0'),
+  paused: false, over: false,
+  slowmoUntil: 0, hasShield: false,
+  diff: localStorage.getItem('carDodgerDiff') || 'medium',
+  player: { lane: Math.floor(LANES/2), x: 0, y: 0, tx: 0 }
+};
+applyDifficulty(state.diff);
+document.getElementById('diffSel').value = state.diff;
+
+function applyDifficulty(k){
+  const d = DIFFS[k] || DIFFS.medium;
+  SPEED_BASE = d.SPEED_BASE;
+  SPEED_INC  = d.SPEED_INC;
+  SPAWN_BASE = d.SPAWN_BASE;
+  SPAWN_MIN  = d.SPAWN_MIN;
+  POWER_RATE = d.POWER_RATE;
+  state.diff = k;
+  localStorage.setItem('carDodgerDiff', k);
+  state.speed = SPEED_BASE;
+  state.spawnInterval = SPAWN_BASE;
+}
+
+calcLaneWidth();
+function calcLaneWidth(){
+  state.laneW = (W - LANE_PAD*2) / state.lanes;
+  state.player.x = laneX(state.player.lane) + state.laneW/2 - PLAYER_W/2;
+  state.player.y = H - PLAYER_H - 28;
+  state.player.tx = state.player.x;
+}
+
+const obstacles = []; // {x,y,w,h,frame}
+const pickups   = []; // {x,y,w,h,type}
+
+/** ====== INPUT ====== */
+function moveLane(d){
+  if (state.paused || state.over) return;
+  state.player.lane = Math.max(0, Math.min(state.lanes-1, state.player.lane + d));
+  state.player.tx   = laneX(state.player.lane) + state.laneW/2 - PLAYER_W/2;
+}
+addEventListener('keydown', e=>{
+  const k = e.key.toLowerCase();
+  if (k==='arrowleft'  || k==='a') moveLane(-1);
+  if (k==='arrowright' || k==='d') moveLane(1);
+  if (e.code==='Space'){ togglePause(); }
+  if (k==='r') reset(true);
+  if (k==='1'){ applyDifficulty('easy');   sfxLevel(); reset(true); }
+  if (k==='2'){ applyDifficulty('medium'); sfxLevel(); reset(true); }
+  if (k==='3'){ applyDifficulty('hard');   sfxLevel(); reset(true); }
+  if (k==='4'){ applyDifficulty('insane'); sfxLevel(); reset(true); }
+});
+document.getElementById('leftBtn').onclick  = ()=>moveLane(-1);
+document.getElementById('rightBtn').onclick = ()=>moveLane(1);
+document.getElementById('pauseBtn').onclick = ()=>togglePause();
+document.getElementById('diffSel').addEventListener('change', e=>{
+  applyDifficulty(e.target.value);
+  sfxLevel(); reset(true);
+});
+// Swipe mobile
+let t0=null, tx=null;
+cvs.addEventListener('touchstart',e=>{t0=e.touches[0].clientX;tx=t0;},{passive:true});
+cvs.addEventListener('touchmove', e=>{tx=e.touches[0].clientX;},{passive:true});
+cvs.addEventListener('touchend',  ()=>{
+  if (t0!=null && tx!=null){
+    const dx = tx - t0; if (Math.abs(dx)>30) moveLane(dx>0?1:-1);
+  }
+  t0=tx=null;
+});
+
+/** ====== HELPERS ====== */
+function laneX(l){ return LANE_PAD + l*state.laneW; }
+function roundRect(x,y,w,h,r,fill,stroke){
+  ctx.beginPath(); ctx.moveTo(x+r,y);
+  ctx.arcTo(x+w,y,x+w,y+h,r);
+  ctx.arcTo(x+w,y+h,x,y+h,r);
+  ctx.arcTo(x,y+h,x,y,r);
+  ctx.arcTo(x,y,x+w,y,r);
+  if (fill) ctx.fill(); if (stroke) ctx.stroke();
+}
+function drawCarFrame(img, frameIndex, x, y, w, h, withLogo=false){
+  const fw = img.width / SPRITE_COLS;
+  const fh = img.height;
+  const sx = frameIndex * fw;
+  ctx.imageSmoothingEnabled = true;
+  ctx.drawImage(img, sx, 0, fw, fh, x, y, w, h);
+  if (withLogo && logoImg.complete){
+    const logoW = w * 0.42, logoH = logoW;
+    const logoX = x + w/2 - logoW/2;
+    const logoY = y + h*0.32;
+    ctx.save(); ctx.globalAlpha = 0.28; // sedikit lebih jelas
+    ctx.drawImage(logoImg, logoX, logoY, logoW, logoH);
+    ctx.restore();
+  }
+}
+
+/** ====== FLOW ====== */
+function reset(full=false){
+  obstacles.length=0; pickups.length=0;
+  state.speed=SPEED_BASE; state.spawnInterval=SPAWN_BASE;
+  state.elapsed=0; state.lastSpawn=0; state.scroll=0;
+  state.hasShield=false; state.slowmoUntil=0;
+  state.over=false; state.paused=false;
+  if (full) state.score=0;
+  state.player.lane=Math.floor(state.lanes/2);
+  state.player.x=laneX(state.player.lane)+state.laneW/2-PLAYER_W/2;
+  state.player.tx=state.player.x;
+}
+function togglePause(){
+  if (state.over) return;
+  state.paused=!state.paused;
+  document.getElementById('pauseBtn').textContent=state.paused?'Resume':'Pause';
+  if (state.paused) sfxPause(); else sfxResume();
+}
+reset(true);
+
+/** ====== LOOP DENGAN GUARD & DEBUG ====== */
+let last = performance.now();
+let PANIC = false;
+
+function loop(now){
+  try {
+    let dt = now - last;
+    last = now;
+
+    // Clamp dt agar tidak ‘meledak’ saat tab pindah/drop frame besar
+    if (dt > 100) dt = 100;
+
+    update(dt);
+    draw();
+  } catch (err) {
+    PANIC = true;
+    showError(err);
+  }
+  if (!PANIC) requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+// Tampilkan error di layar (tanpa buka Console)
+function showError(err){
+  const div = document.createElement('div');
+  div.style = 'position:fixed;bottom:10px;left:10px;background:#200;color:#f88;padding:8px 12px;border-radius:8px;font:12px monospace;z-index:99999;max-width:90vw';
+  div.textContent = 'Error: ' + (err && err.message ? err.message : err);
+  document.body.appendChild(div);
+}
+window.addEventListener('error', e => showError(e.error || e.message));
+window.addEventListener('unhandledrejection', e => showError(e.reason || 'Promise rejection'));
+
+function update(dt){
+  if (state.paused || state.over) return;
+  const slow = (performance.now() < state.slowmoUntil) ? SLOWMO_FACTOR : 1;
+  const eff  = dt * slow;
+
+  state.elapsed += eff;
+  state.scroll  += state.speed * eff * 0.08;
+  state.speed   += SPEED_INC * eff;
+  state.spawnInterval = Math.max(SPAWN_MIN, SPAWN_BASE - state.elapsed*0.06);
+
+  // lerp posisi mobil ke target
+  state.player.x += (state.player.tx - state.player.x) * 0.18;
+
+  // spawn obstacle / power-up
+  if (state.elapsed - state.lastSpawn > state.spawnInterval){
+    state.lastSpawn = state.elapsed;
+    const lane = Math.floor(Math.random()*state.lanes);
+    if (Math.random() < POWER_RATE){
+      const type = Math.random()<0.5 ? 'slow' : 'shield';
+      pickups.push({ x: laneX(lane)+state.laneW/2-18, y:-30, w:36, h:36, type });
+    } else {
+      const frame = Math.random()<0.5 ? FRAMES.ENEMY_BLUE : FRAMES.ENEMY_YELLOW;
+      obstacles.push({ x: laneX(lane)+state.laneW/2-OB_W/2, y:-OB_H-4, w:OB_W, h:OB_H, frame });
+    }
+  }
+
+  const vy = state.speed * eff * 0.22;
+  for (const o of obstacles) o.y += vy;
+  for (const p of pickups)   p.y += vy;
+
+  state.score += eff * 0.01;
+
+  // collision
+  const pr = { x:state.player.x, y:state.player.y, w:PLAYER_W, h:PLAYER_H };
+  for (let i=obstacles.length-1;i>=0;i--){
+    const o = obstacles[i];
+    if (pr.x < o.x+o.w && pr.x+pr.w > o.x && pr.y < o.y+o.h && pr.y+pr.h > o.y){
+      if (state.hasShield){
+        state.hasShield=false; obstacles.splice(i,1);
+        sfxShieldBreak();
+      } else {
+        state.over=true; state.paused=false;
+        state.high = Math.max(state.high, Math.floor(state.score));
+        localStorage.setItem('carDodgerHigh', String(state.high));
+        sfxGameOver();
+      }
+    }
+    if (o.y > H+40) obstacles.splice(i,1);
+  }
+  for (let i=pickups.length-1;i>=0;i--){
+    const p = pickups[i];
+    if (pr.x < p.x+p.w && pr.x+pr.w > p.x && pr.y < p.y+p.h && pr.y+pr.h > p.y){
+      if (p.type==='slow'){ state.slowmoUntil = performance.now() + 2500; sfxPickupSlow(); }
+      else { state.hasShield = true; sfxPickupShield(); }
+      pickups.splice(i,1);
+    }
+    if (p.y > H+40) pickups.splice(i,1);
+  }
+
+  // Hard cap agar entitas tidak berlebihan (stabilitas)
+  if (obstacles.length > 80) obstacles.splice(0, obstacles.length - 80);
+  if (pickups.length   > 30) pickups.splice(0, pickups.length   - 30);
+}
+
+/** ====== RENDER ====== */
+function drawRoad(){
+  ctx.fillStyle=getCSS('--road'); ctx.fillRect(0,0,W,H);
+
+  // marka putus-putus
+  const dashH=28, gap=18; ctx.fillStyle=LANE_COLOR;
+  for (let i=1;i<state.lanes;i++){
+    const x = LANE_PAD + i*state.laneW;
+    let y = -((state.scroll) % (dashH+gap));
+    for (; y<H; y+=dashH+gap) ctx.fillRect(x-2,y,4,dashH);
+  }
+
+  // RIALO pulsing glow (versi ringan)
+  const t = performance.now()/1000;
+  const pulse = 0.45 + 0.45*Math.max(0, Math.sin(t*1.6)); // 0..0.9
+  const alpha = 0.08 + 0.10*pulse;                         // 0.08..0.18
+  ctx.save();
+  ctx.textAlign='center'; ctx.textBaseline='middle';
+  ctx.font='900 116px Inter, system-ui, Segoe UI';
+  ctx.fillStyle='rgba(255,255,255,0.95)';
+  ctx.globalAlpha = alpha;
+  ctx.shadowColor = ACCENT;
+  ctx.shadowBlur  = 16 + 12*pulse; // lebih ringan dari sebelumnya
+  ctx.fillText(BRAND_TEXT, W/2, H*0.52);
+  ctx.shadowBlur = 0;
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = 'rgba(255,255,255,0.25)';
+  ctx.strokeText(BRAND_TEXT, W/2, H*0.52);
+  ctx.restore();
+}
+
+function drawPlayer(x,y){
+  if (carsImg.complete) drawCarFrame(carsImg, FRAMES.PLAYER_RED, x, y, PLAYER_W, PLAYER_H, true);
+  else drawCarFallback(x,y,PLAYER_W,PLAYER_H,'#9fb4ff');
+}
+function drawObstacle(o){
+  if (carsImg.complete) drawCarFrame(carsImg, o.frame, o.x, o.y, OB_W, OB_H, false);
+  else drawCarFallback(o.x,o.y,OB_W,OB_H,'#ff5c7a');
+}
+function drawCarFallback(x,y,w,h,base){
+  ctx.fillStyle=base; roundRect(x,y,w,h,12,true,false);
+  ctx.fillStyle='#e9f1ff'; roundRect(x+10,y+18,w-20,h*.32,10,true,false);
+  ctx.fillStyle=ACCENT; ctx.fillRect(x+w/2-2,y+8,4,h-16);
+}
+
+function drawPickup(p){
+  ctx.save(); ctx.fillStyle=POWER; roundRect(p.x,p.y,p.w,p.h,8,true,false);
+  ctx.fillStyle='#222';
+  if (p.type==='slow'){
+    ctx.beginPath(); ctx.arc(p.x+p.w/2,p.y+p.h/2,10,0,Math.PI*2); ctx.fill();
+    ctx.strokeStyle='#fff'; ctx.lineWidth=2;
+    ctx.beginPath(); ctx.arc(p.x+p.w/2,p.y+p.h/2,8,0,Math.PI*2); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(p.x+p.w/2,p.y+p.h/2); ctx.lineTo(p.x+p.w/2+6,p.y+p.h/2); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(p.x+p.w/2,p.y+p.h/2); ctx.lineTo(p.x+p.w/2,p.y+p.h/2-5); ctx.stroke();
+  } else {
+    ctx.beginPath(); const cx=p.x+p.w/2, cy=p.y+10;
+    ctx.moveTo(cx,cy);
+    ctx.quadraticCurveTo(cx+12,cy+4,cx+10,cy+18);
+    ctx.quadraticCurveTo(cx,cy+28,cx-10,cy+18);
+    ctx.quadraticCurveTo(cx-12,cy+4,cx,cy);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+function drawHUD(){
+  ctx.fillStyle='#cfe1ff'; ctx.font='bold 20px system-ui';
+  ctx.textAlign='left';  ctx.fillText(`Score: ${Math.floor(state.score)}`,16,28);
+  ctx.textAlign='right'; ctx.fillText(`High: ${Math.floor(state.high)}`,W-16,28);
+
+  // lencana level
+  ctx.textAlign='center'; ctx.font='600 12px system-ui';
+  ctx.fillStyle='rgba(255,255,255,.8)';
+  ctx.fillText(`LEVEL: ${state.diff.toUpperCase()}`, W/2, 48);
+
+  if (state.hasShield){
+    ctx.fillStyle='rgba(0,224,184,0.28)';
+    roundRect(state.player.x-6,state.player.y-6,PLAYER_W+12,PLAYER_H+12,14,true,false);
+  }
+  if (performance.now() < state.slowmoUntil){
+    ctx.fillStyle='rgba(255,255,255,0.08)'; ctx.fillRect(0,0,W,H);
+    ctx.fillStyle='#e9f1ff'; ctx.font='bold 16px system-ui';
+    ctx.textAlign='center'; ctx.fillText('SLOW-MO', W/2, 66);
+  }
+  if (state.paused) overlay('PAUSED\n(Press Space)');
+  if (state.over)   overlay('GAME OVER\nR untuk restart');
+}
+function overlay(text){
+  ctx.save(); ctx.fillStyle='rgba(0,0,0,0.45)'; ctx.fillRect(0,0,W,H);
+  ctx.fillStyle=ACCENT; ctx.textAlign='center'; ctx.font='bold 32px system-ui';
+  text.split('\n').forEach((t,i)=>ctx.fillText(t,W/2,H*0.42+i*36));
+  ctx.restore();
+}
+
+function draw(){
+  ctx.clearRect(0,0,W,H);
+  drawRoad();
+  drawPlayer(state.player.x, state.player.y);
+  for (const o of obstacles) drawObstacle(o);
+  for (const p of pickups)   drawPickup(p);
+  drawHUD();
+}
+</script>
+</body>
+</html>
